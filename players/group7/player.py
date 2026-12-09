@@ -42,7 +42,7 @@ from players.group7.planner import (
     travel,
 )
 from players.group7.timing import birth_start
-from players.group7.tiny import Tiny, seasonal
+from players.group7.tiny import Hover, seasonal
 
 TOLERANCE_STEPS = 2  # position quantization steps of slack in refine_centers
 FIRST_GUESS = 0.5 * RADIUS  # km: a zone's centre is guessed this far past its edge
@@ -52,6 +52,9 @@ ACTIONS = tuple(Action(depth) for depth in Depth)
 ZONES = tuple(Zone)
 
 
+# Up to this many bytes we keep no map: the 1-byte holding-pair strategy
+# beat our 4-byte layout (58 oceans: mean 288 vs 170) but not the 5-byte one.
+TINY_MAX = 4
 CONE = 25.0  # degrees: currents all within this cone -> seasonal fallback
 RAND_SWITCH = 12.0  # search: mean days riding one current before switching
 # Inherited risk gene (only where a byte is spare): how many travel days one
@@ -185,6 +188,8 @@ class Player7(Player):
     def __init__(self, memory_size, lifetime_days, rng):
         super().__init__(memory_size, lifetime_days, rng)
         plan = grid.memory_plan(memory_size)
+        if memory_size <= TINY_MAX:
+            plan = (None, None)
         if GENES and memory_size >= 16:
             # Keep the last byte for the gene: it beat the richer layout at
             # 64 B (20 oceans, mean 1399 -> 1446) and is free elsewhere.
@@ -193,7 +198,7 @@ class Player7(Player):
         self.grid: grid.GridConfig | None = plan[1]
         self.mapped = tuple(ZONES[z] for z in self.grid.zones) if self.grid else ()
         self.margin = MAPPED_ROUTE_MARGIN if Zone.PRED in self.mapped else ROUTE_MARGIN
-        self.tiny = Tiny(memory_size, rng) if self.layout is None else None
+        self.tiny = Hover(memory_size, rng) if self.layout is None else None
         used = 0
         if self.layout:
             used = self.layout.total_bytes
@@ -228,7 +233,8 @@ class Player7(Player):
 
     def act_inner(self, snapshot: JellyfishSnapshot) -> Action:
         s = snapshot
-        if self.layout is None:
+        if self.layout is None or self.tiny is not None:
+            assert self.tiny is not None
             return self.tiny.act(s)
 
         self.depth_now = int(s.depth)
@@ -270,6 +276,7 @@ class Player7(Player):
     def risk_gene(self, s: JellyfishSnapshot, founder: bool, age: int) -> int:
         """Read (and at birth set or mutate) the inherited risk gene."""
         mem, i = s.memory, self.gene_at
+        assert i is not None
         if (
             founder
             and age == 0
@@ -351,10 +358,12 @@ class Player7(Player):
 
     # ============================================================ decisions
     def decide(self, st: State, s: JellyfishSnapshot) -> Action:
+        assert self.layout is not None
+        bits = self.layout.heading_bits
         headings = tuple(st.headings)
-        if CONE and collinear(headings, self.layout.heading_bits):
+        if CONE and collinear(headings, bits):
             return seasonal(s)
-        model = current_model(headings, self.layout.heading_bits)
+        model = current_model(headings, bits)
         day = (s.year - 1) * 360 + s.day_of_year - 1
         pos = st.pos
         pred = st.pred_center()
@@ -362,9 +371,7 @@ class Player7(Player):
             # We are inside, so the centre is within RADIUS: pull it closer.
             pred = shift(pos, delta(pos, pred), 0.5 * RADIUS / dist(pos, pred))
             st.set_pred(pred)
-        if self.memory_size >= 16 and not can_hold_position(
-            headings, self.layout.heading_bits
-        ):
+        if self.memory_size >= 16 and not can_hold_position(headings, bits):
             return self.one_way_action(st, s, model, day, pos, pred)
         zone = self.goal(s)
         inside = s.in_feeding_zone if zone == Zone.FEED else s.in_breeding_zone
