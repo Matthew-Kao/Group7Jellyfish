@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from itertools import pairwise
-from math import hypot, sqrt
+from math import cos, hypot, radians, sin, sqrt
 
 from core.action import Action
 from core.depth import Depth
@@ -29,6 +29,7 @@ from core.snapshot import JellyfishSnapshot
 from players.group7 import grid
 from players.group7 import planner as _planner
 from players.group7.bits import Layout
+from players.group7.four import Four
 from players.group7.geometry import RADIUS, Point, delta, dist, shift
 from players.group7.memory import State, Zone, load, quantize, store
 from players.group7.planner import (
@@ -42,7 +43,7 @@ from players.group7.planner import (
     travel,
 )
 from players.group7.timing import birth_start
-from players.group7.tiny import Hover, seasonal
+from players.group7.tiny import Tiny, seasonal
 
 TOLERANCE_STEPS = 2  # position quantization steps of slack in refine_centers
 FIRST_GUESS = 0.5 * RADIUS  # km: a zone's centre is guessed this far past its edge
@@ -52,11 +53,21 @@ ACTIONS = tuple(Action(depth) for depth in Depth)
 ZONES = tuple(Zone)
 
 
-# Up to this many bytes we keep no map: the 1-byte holding-pair strategy
-# beat our 4-byte layout (58 oceans: mean 288 vs 170) but not the 5-byte one.
-TINY_MAX = 4
+# Up to this size, no compact map layout: 1-3 B hover without a map
+# (tiny.py); 4-5 B keep headings and food relative to us (four.py). At 4 B
+# that beat hovering (20 random oceans x 16 settings: wins 168 to 110, mean
+# population 1426 -> 1748, alive 68% -> 82%) and our 4 B map layout; at 5 B,
+# with a home byte, it beat the 5 B map layout (wins 152 to 120, alive
+# 61% -> 82%, mean rank against the class 3.62 -> 3.56).
+TINY_MAX = 5
+FOUR_BYTES = 4
 CONE = 25.0  # degrees: currents all within this cone -> seasonal fallback
 RAND_SWITCH = 12.0  # search: mean days riding one current before switching
+# Predator handling (together, over 368 configs at 8 and 32 B, J 5/10, all
+# S, random and class maps: wins 116 to 93, alive 89% -> 92%, founders eaten
+# in the first half-year 20% -> 15%):
+LOOK_DAYS = 8  # search: days ahead to check a ride against the predator
+ESCAPE_SWING = radians(40.0)  # escape: how far off the predator estimate may be
 # Inherited risk gene (only where a byte is spare): how many travel days one
 # day in the predator zone is worth. Founders draw one at random, the young
 # inherit it and sometimes mutate, so lineages whose risk level suits the
@@ -155,19 +166,50 @@ def ahead(pos: Point, vel, km: float) -> Point:
     return shift(pos, vel, km / speed) if speed > 1e-9 else pos
 
 
+def _exit_days(rel: Point, v) -> float:
+    """Days t until |rel + t v| = R (+margin), i.e. until we leave the disc."""
+    vx, vy = v
+    a = vx * vx + vy * vy
+    b = 2 * (rel[0] * vx + rel[1] * vy)
+    c = rel[0] ** 2 + rel[1] ** 2 - (RADIUS + PRED_MARGIN) ** 2
+    disc = b * b - 4 * a * c
+    days = (-b + sqrt(max(disc, 0.0))) / (2 * a) if a > 1e-12 else float("inf")
+    return days if days > 0 else float("inf")
+
+
 def escape(pos: Point, pred: Point, model) -> int:
     """Depth that carries us out of the predator zone soonest: either back
-    out, or straight through if no current points away from its centre."""
+    out, or straight through if no current points away from its centre.
+
+    The centre estimate is often tens of degrees off, so score each current
+    against the estimate and against copies of it swung ESCAPE_SWING either
+    way around the nearest rim point (after Group 5), and take the current
+    whose worst case is shortest. Backing out the way we came does well
+    under all three."""
     rel = delta(pred, pos)  # our position relative to the predator centre
+    if ESCAPE_SWING:
+        d = hypot(*rel)
+        if d > 1e-6:
+            ux, uy = rel[0] / d, rel[1] / d  # from the centre towards us
+            d = min(d, RADIUS - 10.0)
+            rim = (ux * RADIUS, uy * RADIUS)  # nearest rim point, centre-relative
+            rels = []
+            for ang in (0.0, ESCAPE_SWING, -ESCAPE_SWING):
+                ca, sa = cos(ang), sin(ang)
+                # centre swung around the rim point; our offset from it
+                cx = rim[0] - (rim[0] * ca - rim[1] * sa)
+                cy = rim[1] - (rim[0] * sa + rim[1] * ca)
+                rels.append((ux * d - cx, uy * d - cy))
+            best, best_days = 0, float("inf")
+            for depth, v in enumerate(model.vels):
+                days = max(_exit_days(r, v) for r in rels)
+                if days < best_days:
+                    best, best_days = depth, days
+            return best
     best, best_days = 0, float("inf")
-    for depth, (vx, vy) in enumerate(model.vels):
-        # Days t until |rel + t v| = R, i.e. until we leave the disc.
-        a = vx * vx + vy * vy
-        b = 2 * (rel[0] * vx + rel[1] * vy)
-        c = rel[0] ** 2 + rel[1] ** 2 - (RADIUS + PRED_MARGIN) ** 2
-        disc = b * b - 4 * a * c
-        days = (-b + sqrt(max(disc, 0.0))) / (2 * a) if a > 1e-12 else float("inf")
-        if 0 < days < best_days:
+    for depth, v in enumerate(model.vels):
+        days = _exit_days(rel, v)
+        if days < best_days:
             best, best_days = depth, days
     return best  # no exit found (estimate off): surface, the fastest way through
 
@@ -188,17 +230,18 @@ class Player7(Player):
     def __init__(self, memory_size, lifetime_days, rng):
         super().__init__(memory_size, lifetime_days, rng)
         plan = grid.memory_plan(memory_size)
-        if memory_size <= TINY_MAX:
-            plan = (None, None)
         if GENES and memory_size >= 16:
             # Keep the last byte for the gene: it beat the richer layout at
             # 64 B (20 oceans, mean 1399 -> 1446) and is free elsewhere.
             plan = grid.memory_plan(memory_size - 1)
+        if memory_size <= TINY_MAX:
+            plan = (None, None)
         self.layout: Layout | None = plan[0]
         self.grid: grid.GridConfig | None = plan[1]
         self.mapped = tuple(ZONES[z] for z in self.grid.zones) if self.grid else ()
         self.margin = MAPPED_ROUTE_MARGIN if Zone.PRED in self.mapped else ROUTE_MARGIN
-        self.tiny = Hover(memory_size, rng) if self.layout is None else None
+        small = Four if memory_size >= FOUR_BYTES else Tiny
+        self.tiny = small(memory_size, rng) if self.layout is None else None
         used = 0
         if self.layout:
             used = self.layout.total_bytes
@@ -233,8 +276,7 @@ class Player7(Player):
 
     def act_inner(self, snapshot: JellyfishSnapshot) -> Action:
         s = snapshot
-        if self.layout is None or self.tiny is not None:
-            assert self.tiny is not None
+        if self.layout is None:
             return self.tiny.act(s)
 
         self.depth_now = int(s.depth)
@@ -276,7 +318,6 @@ class Player7(Player):
     def risk_gene(self, s: JellyfishSnapshot, founder: bool, age: int) -> int:
         """Read (and at birth set or mutate) the inherited risk gene."""
         mem, i = s.memory, self.gene_at
-        assert i is not None
         if (
             founder
             and age == 0
@@ -358,12 +399,10 @@ class Player7(Player):
 
     # ============================================================ decisions
     def decide(self, st: State, s: JellyfishSnapshot) -> Action:
-        assert self.layout is not None
-        bits = self.layout.heading_bits
         headings = tuple(st.headings)
-        if CONE and collinear(headings, bits):
+        if CONE and collinear(headings, self.layout.heading_bits):
             return seasonal(s)
-        model = current_model(headings, bits)
+        model = current_model(headings, self.layout.heading_bits)
         day = (s.year - 1) * 360 + s.day_of_year - 1
         pos = st.pos
         pred = st.pred_center()
@@ -371,7 +410,9 @@ class Player7(Player):
             # We are inside, so the centre is within RADIUS: pull it closer.
             pred = shift(pos, delta(pos, pred), 0.5 * RADIUS / dist(pos, pred))
             st.set_pred(pred)
-        if self.memory_size >= 16 and not can_hold_position(headings, bits):
+        if self.memory_size >= 16 and not can_hold_position(
+            headings, self.layout.heading_bits
+        ):
             return self.one_way_action(st, s, model, day, pos, pred)
         zone = self.goal(s)
         inside = s.in_feeding_zone if zone == Zone.FEED else s.in_breeding_zone
@@ -463,12 +504,22 @@ class Player7(Player):
         if self.rng.random() < 1.0 / RAND_SWITCH:
             depth = pair[depth == pair[0]]
         if pred is not None:
+            # Look several days ahead: a straight ride wraps around the ocean
+            # and comes back through the same predator zone, and one day of
+            # warning is too late to steer around it. Keep the chosen current
+            # if it stays clear, else the other one, else whichever current
+            # (fastest first) does.
             r = RADIUS + self.margin
             other = pair[depth == pair[0]]
-            if dist(shift(pos, model.vels[depth]), pred) <= r and (
-                dist(shift(pos, model.vels[other]), pred) > r
-            ):
-                depth = other
+            order = (depth, other) + tuple(d for d in range(4) if d not in pair)
+            exposure = [
+                sum(
+                    dist((pos[0] + vx * t, pos[1] + vy * t), pred) <= r
+                    for t in range(1, LOOK_DAYS + 1)
+                )
+                for vx, vy in (model.vels[d] for d in order)
+            ]
+            depth = order[min(range(len(order)), key=lambda i: (exposure[i], i))]
         return depth
 
     # ================================================= too little memory
